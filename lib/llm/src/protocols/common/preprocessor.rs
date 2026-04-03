@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 use std::sync::Arc;
 
 use derive_builder::Builder;
@@ -190,6 +190,16 @@ pub struct PreprocessedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_args: Option<serde_json::Value>,
 
+    /// Optional cache salt forwarded to backends and folded into router KV hashes.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
+
+    /// Optional hierarchical namespace used for KV cache isolation.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_info: Option<Vec<String>>,
+
     /// Optional request timestamp in milliseconds forwarded from nvext.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +246,28 @@ impl PreprocessedRequest {
             return (&self.token_ids, None);
         }
         (tokens, Some(mm.block_mm_infos.as_slice()))
+    }
+
+    /// Return the ordered namespace components that should participate in KV hash computation.
+    ///
+    /// The router folds `cache_salt` ahead of user namespace components so request-side hashing
+    /// matches backends that encode cache-salt and namespace isolation in the same hash domain.
+    pub fn kv_hash_namespace(&self) -> Option<Cow<'_, [String]>> {
+        match (self.cache_salt.as_ref(), self.namespace_info.as_deref()) {
+            (None, None) => None,
+            (None, Some(namespace)) if namespace.is_empty() => None,
+            (None, Some(namespace)) => Some(Cow::Borrowed(namespace)),
+            (Some(cache_salt), None) => Some(Cow::Owned(vec![cache_salt.clone()])),
+            (Some(cache_salt), Some(namespace)) if namespace.is_empty() => {
+                Some(Cow::Owned(vec![cache_salt.clone()]))
+            }
+            (Some(cache_salt), Some(namespace)) => {
+                let mut components = Vec::with_capacity(namespace.len() + 1);
+                components.push(cache_salt.clone());
+                components.extend_from_slice(namespace);
+                Some(Cow::Owned(components))
+            }
+        }
     }
 }
 

@@ -228,6 +228,7 @@ where
         context_id: Option<&str>,
         tokens: &[u32],
         block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
+        kv_cache_namespace: Option<&[String]>,
         router_config_override: Option<&RouterConfigOverride>,
         update_states: bool,
         lora_name: Option<String>,
@@ -245,6 +246,7 @@ where
         let hash_options = BlockHashOptions {
             block_mm_infos,
             lora_name: lora_name.as_deref(),
+            kv_cache_namespace,
             is_eagle: Some(self.is_eagle),
         };
 
@@ -322,6 +324,7 @@ where
         request_id: String,
         tokens: &[u32],
         block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
+        kv_cache_namespace: Option<&[String]>,
         overlap_blocks: u32,
         expected_output_tokens: Option<u32>,
         worker: WorkerWithDpRank,
@@ -332,6 +335,7 @@ where
         let hash_options = BlockHashOptions {
             block_mm_infos,
             lora_name: lora_name.as_deref(),
+            kv_cache_namespace,
             is_eagle: Some(self.is_eagle),
         };
 
@@ -401,6 +405,7 @@ where
         &self,
         tokens: &[u32],
         block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
+        kv_cache_namespace: Option<&[String]>,
         worker: WorkerWithDpRank,
         lora_name: Option<&str>,
     ) -> Result<u32, KvRouterError> {
@@ -410,6 +415,7 @@ where
             BlockHashOptions {
                 block_mm_infos,
                 lora_name,
+                kv_cache_namespace,
                 is_eagle: Some(self.is_eagle),
             },
         );
@@ -423,12 +429,14 @@ where
         tokens: &[u32],
         router_config_override: Option<&RouterConfigOverride>,
         block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
+        kv_cache_namespace: Option<&[String]>,
         lora_name: Option<&str>,
     ) -> Result<Vec<PotentialLoad>> {
         let isl_tokens = tokens.len();
         let hash_options = BlockHashOptions {
             block_mm_infos,
             lora_name,
+            kv_cache_namespace,
             is_eagle: Some(self.is_eagle),
         };
         let block_hashes = compute_block_hash_for_seq(tokens, self.block_size, hash_options);
@@ -484,6 +492,7 @@ where
                         Some(&context_id),
                         &tokens,
                         block_mm_infos.as_deref(),
+                        None,
                         None,
                         true,
                         None,

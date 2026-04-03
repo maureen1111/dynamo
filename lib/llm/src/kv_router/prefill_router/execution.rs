@@ -65,10 +65,12 @@ impl PrefillRouter {
                 .as_ref()
                 .and_then(|r| r.allowed_worker_ids.clone());
             let (routing_token_ids, block_mm_infos) = req.block_mm_routing_info();
+            let kv_hash_namespace = req.kv_hash_namespace();
             match self
                 .query_prefill_worker(
                     routing_token_ids,
                     block_mm_infos,
+                    kv_hash_namespace.as_deref(),
                     false,
                     lora_name,
                     priority_jump,
@@ -262,6 +264,7 @@ impl PrefillRouter {
         &self,
         token_ids: &[u32],
         block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
+        kv_cache_namespace: Option<&[String]>,
         update_states: bool,
         lora_name: Option<String>,
         priority_jump: f64,
@@ -280,6 +283,7 @@ impl PrefillRouter {
                         None,
                         token_ids,
                         block_mm_infos,
+                        kv_cache_namespace,
                         None,
                         update_states,
                         lora_name,

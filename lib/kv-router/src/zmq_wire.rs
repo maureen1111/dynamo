@@ -90,6 +90,9 @@ pub enum RawKvEvent {
         /// Multimodal extra info for each block (length should match block_hashes)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_mm_infos: Option<Vec<Option<BlockExtraInfo>>>,
+        /// Ordered cache-isolation namespace components derived from extra_keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_hash_namespace: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         is_eagle: Option<bool>,
     },
@@ -151,6 +154,36 @@ pub fn extra_keys_to_block_mm_infos(
     }
 
     Some(infos)
+}
+
+/// Convert vLLM BlockStored extra_keys to request-level cache-isolation namespace components.
+///
+/// We only inspect the first block because vLLM applies cache_salt / namespace_info extra keys
+/// to the first block and relies on rolling block hashes for the rest of the sequence.
+pub fn extra_keys_to_block_hash_namespace(
+    extra_keys: Option<&[Option<Vec<String>>]>,
+    lora_name: Option<&str>,
+) -> Option<Vec<String>> {
+    let first_block_keys = extra_keys?.first()?.as_ref()?;
+    let mut skipped_lora_name = false;
+    let namespace: Vec<String> = first_block_keys
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .filter(|key| parse_mm_hash_from_extra_key(key).is_none())
+        .filter(|key| {
+            if !skipped_lora_name && lora_name == Some(*key) {
+                skipped_lora_name = true;
+                false
+            } else {
+                true
+            }
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+
+    (!namespace.is_empty()).then_some(namespace)
 }
 
 // -------------------------------------------------------------------------
@@ -249,6 +282,9 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 };
                 let block_size =
                     block_size.ok_or_else(|| de::Error::missing_field("block_size"))?;
+                let lora_name = lora_name.unwrap_or(None);
+                let block_hash_namespace =
+                    extra_keys_to_block_hash_namespace(extra_keys.as_deref(), lora_name.as_deref());
                 let block_mm_infos = block_mm_infos
                     .unwrap_or(None)
                     .or_else(|| extra_keys_to_block_mm_infos(extra_keys.unwrap_or(None)));
@@ -258,8 +294,9 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     token_ids: raw_token_ids,
                     block_size,
                     medium: medium.unwrap_or(None),
-                    lora_name: lora_name.unwrap_or(None),
+                    lora_name,
                     block_mm_infos,
+                    block_hash_namespace,
                     is_eagle: Some(is_eagle),
                 })
             }
@@ -315,6 +352,8 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
 
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
 
+                let block_hash_namespace =
+                    extra_keys_to_block_hash_namespace(extra_keys.as_deref(), lora_name.as_deref());
                 let block_mm_infos =
                     block_mm_infos.or_else(|| extra_keys_to_block_mm_infos(extra_keys));
 
@@ -338,6 +377,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     medium,
                     lora_name,
                     block_mm_infos,
+                    block_hash_namespace,
                     is_eagle: Some(is_eagle),
                 })
             }
@@ -393,6 +433,7 @@ pub fn convert_event(
             block_size,
             lora_name,
             block_mm_infos,
+            block_hash_namespace,
             medium: _,
             is_eagle,
         } => {
@@ -441,6 +482,7 @@ pub fn convert_event(
                         &num_block_tokens,
                         &block_hashes_u64,
                         lora_name.as_deref(),
+                        block_hash_namespace.as_deref(),
                         warning_count,
                         block_mm_infos.as_deref(),
                         is_eagle,
@@ -481,6 +523,7 @@ pub fn create_stored_block_from_parts(
     block_hash: u64,
     token_ids: &[u32],
     lora_name: Option<&str>,
+    kv_cache_namespace: Option<&[String]>,
     mm_extra_info: Option<BlockExtraInfo>,
     is_eagle: Option<bool>,
 ) -> KvCacheStoredBlockData {
@@ -491,6 +534,7 @@ pub fn create_stored_block_from_parts(
         BlockHashOptions {
             block_mm_infos: block_mm_infos.as_deref(),
             lora_name,
+            kv_cache_namespace,
             is_eagle,
         },
     )[0];
@@ -517,6 +561,7 @@ pub fn create_stored_blocks(
     num_block_tokens: &[u64],
     block_hashes: &[u64],
     lora_name: Option<&str>,
+    kv_cache_namespace: Option<&[String]>,
     warning_count: &Arc<AtomicU32>,
     block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
     is_eagle: Option<bool>,
@@ -562,6 +607,7 @@ pub fn create_stored_blocks(
             *block_hash_it,
             tokens,
             lora_name,
+            kv_cache_namespace,
             mm_extra_info,
             is_eagle,
         ));
@@ -620,6 +666,7 @@ mod tests {
             medium: None,
             lora_name: None,
             block_mm_infos: None,
+            block_hash_namespace: None,
             is_eagle: Some(true),
         };
         let warning_count = Arc::new(AtomicU32::new(0));
@@ -657,6 +704,88 @@ mod tests {
 
                 assert_eq!(store_data.blocks[0].tokens_hash, expected_first[0]);
                 assert_eq!(store_data.blocks[1].tokens_hash, expected_second[0]);
+            }
+            other => panic!("expected Stored event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_deserialize_block_stored_namespace_from_extra_keys() {
+        let raw_event = (
+            "BlockStored",
+            vec![BlockHashValue::Unsigned(31)],
+            Option::<BlockHashValue>::None,
+            vec![1u32, 2, 3, 4],
+            4usize,
+            Option::<u64>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            Some(vec![Some(vec!["tenant-a".to_string(), "user-1".to_string()])]),
+        );
+        let encoded = to_vec(&raw_event).unwrap();
+        let event: RawKvEvent = from_slice(&encoded).unwrap();
+
+        match event {
+            RawKvEvent::BlockStored {
+                block_hash_namespace,
+                ..
+            } => {
+                assert_eq!(
+                    block_hash_namespace,
+                    Some(vec!["tenant-a".to_string(), "user-1".to_string()])
+                );
+            }
+            other => panic!("expected BlockStored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_namespace_preserves_component_matching_lora_after_first_marker() {
+        let namespace = extra_keys_to_block_hash_namespace(
+            Some(&[Some(vec![
+                "adapter-a".to_string(),
+                "tenant-a".to_string(),
+                "adapter-a".to_string(),
+            ])]),
+            Some("adapter-a"),
+        );
+
+        assert_eq!(
+            namespace,
+            Some(vec!["tenant-a".to_string(), "adapter-a".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_convert_event_uses_namespace_for_tokens_hash() {
+        let namespace = vec!["tenant-a".to_string(), "user-1".to_string()];
+        let raw_event = RawKvEvent::BlockStored {
+            block_hashes: vec![BlockHashValue::Unsigned(41)],
+            parent_block_hash: None,
+            token_ids: vec![10, 11, 12, 13],
+            block_size: 4,
+            medium: None,
+            lora_name: None,
+            block_mm_infos: None,
+            block_hash_namespace: Some(namespace.clone()),
+            is_eagle: Some(false),
+        };
+        let warning_count = Arc::new(AtomicU32::new(0));
+        let placement_event =
+            convert_event(raw_event, 8, 4, WorkerWithDpRank::new(5, 0), &warning_count);
+
+        match placement_event.event.data {
+            KvCacheEventData::Stored(store_data) => {
+                let expected = compute_block_hash_for_seq(
+                    &[10, 11, 12, 13],
+                    4,
+                    BlockHashOptions {
+                        kv_cache_namespace: Some(&namespace),
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(store_data.blocks.len(), 1);
+                assert_eq!(store_data.blocks[0].tokens_hash, expected[0]);
             }
             other => panic!("expected Stored event, got {other:?}"),
         }

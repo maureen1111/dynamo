@@ -68,6 +68,21 @@ def map_finish_reason(raw_reason: str | None) -> FinishReason | None:
     return mapped
 
 
+def _normalize_namespace_info(namespace_info: Any) -> list[str] | None:
+    if namespace_info is None:
+        return None
+
+    if isinstance(namespace_info, str):
+        components = [part.strip() for part in namespace_info.split("|")]
+    elif isinstance(namespace_info, (list, tuple)):
+        components = [str(part).strip() for part in namespace_info if part is not None]
+    else:
+        components = [str(namespace_info).strip()]
+
+    normalized = [component for component in components if component]
+    return normalized or None
+
+
 class VllmProcessor:
     def __init__(
         self,
@@ -185,8 +200,14 @@ class VllmProcessor:
             prompt_inputs["multi_modal_data"] = engine_prompt["multi_modal_data"]
         if "multi_modal_uuids" in engine_prompt:
             prompt_inputs["multi_modal_uuids"] = engine_prompt["multi_modal_uuids"]
-        if request_for_sampling.cache_salt is not None:
-            prompt_inputs["cache_salt"] = request_for_sampling.cache_salt
+        cache_salt = getattr(request_for_sampling, "cache_salt", None)
+        namespace_info = _normalize_namespace_info(
+            getattr(request_for_sampling, "namespace_info", None)
+        )
+        if cache_salt is not None:
+            prompt_inputs["cache_salt"] = cache_salt
+        if namespace_info is not None:
+            prompt_inputs["namespace_info"] = namespace_info
         if request_for_sampling.mm_processor_kwargs is not None:
             prompt_inputs[
                 "mm_processor_kwargs"
@@ -250,6 +271,10 @@ class VllmProcessor:
             "eos_token_ids": self._get_eos_token_ids(),
             "annotations": [],
         }
+        if cache_salt is not None:
+            dynamo_preproc["cache_salt"] = cache_salt
+        if namespace_info is not None:
+            dynamo_preproc["namespace_info"] = namespace_info
 
         post = StreamingPostProcessor(
             tokenizer=self.tokenizer,
@@ -290,6 +315,8 @@ class VllmProcessor:
                     stop_conditions=dynamo_preproc["stop_conditions"],
                     sampling_options=dynamo_preproc["sampling_options"],
                     output_options=dynamo_preproc["output_options"],
+                    cache_salt=dynamo_preproc.get("cache_salt"),
+                    namespace_info=dynamo_preproc.get("namespace_info"),
                 )
             else:
                 dynamo_stream = await self.router.generate(

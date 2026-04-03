@@ -32,7 +32,28 @@ pub fn compute_block_hash(data: &[u8]) -> LocalBlockHash {
 pub struct BlockHashOptions<'a> {
     pub block_mm_infos: Option<&'a [Option<BlockExtraInfo>]>,
     pub lora_name: Option<&'a str>,
+    pub kv_cache_namespace: Option<&'a [String]>,
     pub is_eagle: Option<bool>,
+}
+
+fn namespace_hash(namespace: &[String]) -> Option<u64> {
+    let mut bytes = Vec::new();
+    let mut saw_component = false;
+
+    for component in namespace
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|component| !component.is_empty())
+    {
+        if saw_component {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(component.as_bytes());
+        saw_component = true;
+    }
+
+    saw_component.then(|| xxh3::xxh3_64(&bytes))
 }
 
 #[inline]
@@ -70,6 +91,9 @@ fn hash_block_no_mm(chunk: &[u32], seed: u64, scratch_bytes: &mut Vec<u8>) -> Lo
 /// Because LoRA identity applies uniformly to every block in a sequence, encoding it in the
 /// seed is more efficient than appending per-block bytes and matches the approach used by
 /// KVBM's `SaltHash`.
+///
+/// When `kv_cache_namespace` is provided, its ordered components are normalized with a NUL
+/// delimiter and mixed into the request-scoped seed.
 pub fn compute_block_hash_for_seq(
     tokens: &[u32],
     kv_block_size: u32,
@@ -79,10 +103,13 @@ pub fn compute_block_hash_for_seq(
         return Vec::new();
     }
 
-    let seed = match options.lora_name.filter(|n| !n.is_empty()) {
-        Some(name) => XXH3_SEED.wrapping_add(xxh3::xxh3_64(name.as_bytes())),
-        None => XXH3_SEED,
-    };
+    let mut seed = XXH3_SEED;
+    if let Some(name) = options.lora_name.filter(|n| !n.is_empty()) {
+        seed = seed.wrapping_add(xxh3::xxh3_64(name.as_bytes()));
+    }
+    if let Some(namespace_hash) = options.kv_cache_namespace.and_then(namespace_hash) {
+        seed = seed.wrapping_add(namespace_hash);
+    }
     let is_eagle_flag = options.is_eagle.unwrap_or(false);
     let stride = kv_block_size as usize;
     let window_size = if is_eagle_flag { stride + 1 } else { stride };
@@ -790,6 +817,7 @@ pub struct TokensWithHashes {
     block_size: u32,
     block_mm_infos: Option<Vec<Option<BlockExtraInfo>>>,
     lora_name: Option<String>,
+    kv_cache_namespace: Option<Vec<String>>,
     block_hashes: Option<Vec<LocalBlockHash>>,
     seq_hashes: Option<Vec<SequenceHash>>,
     is_eagle: Option<bool>,
@@ -803,6 +831,7 @@ impl TokensWithHashes {
             block_size,
             block_mm_infos: None,
             lora_name: None,
+            kv_cache_namespace: None,
             block_hashes: None,
             seq_hashes: None,
             is_eagle: None,
@@ -818,6 +847,16 @@ impl TokensWithHashes {
     /// Sets the LoRA adapter name for hash computation.
     pub fn with_lora_name(mut self, name: String) -> Self {
         self.lora_name = Some(name);
+        self
+    }
+
+    /// Sets the KV cache namespace for request-level hash isolation.
+    pub fn with_kv_cache_namespace(mut self, namespace: Vec<String>) -> Self {
+        self.kv_cache_namespace = if namespace.is_empty() {
+            None
+        } else {
+            Some(namespace)
+        };
         self
     }
 
@@ -873,6 +912,7 @@ impl TokensWithHashes {
                 BlockHashOptions {
                     block_mm_infos: self.block_mm_infos.as_deref(),
                     lora_name: self.lora_name.as_deref(),
+                    kv_cache_namespace: self.kv_cache_namespace.as_deref(),
                     is_eagle: self.is_eagle,
                 },
             ));
@@ -1015,6 +1055,59 @@ mod tests {
     }
 
     #[test]
+    fn test_namespace_produces_different_hash() {
+        let tokens: Vec<u32> = (0..4).collect();
+        let base = compute_block_hash_for_seq(&tokens, 4, BlockHashOptions::default());
+        let tenant_a = vec!["tenant-a".to_string()];
+        let tenant_b = vec!["tenant-b".to_string()];
+        let hash_a = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                kv_cache_namespace: Some(&tenant_a),
+                ..Default::default()
+            },
+        );
+        let hash_b = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                kv_cache_namespace: Some(&tenant_b),
+                ..Default::default()
+            },
+        );
+
+        assert_ne!(base[0], hash_a[0]);
+        assert_ne!(base[0], hash_b[0]);
+        assert_ne!(hash_a[0], hash_b[0]);
+    }
+
+    #[test]
+    fn test_namespace_uses_unambiguous_delimiter() {
+        let tokens: Vec<u32> = (0..4).collect();
+        let namespace_a = vec!["a:b".to_string(), "c".to_string()];
+        let namespace_b = vec!["a".to_string(), "b:c".to_string()];
+        let hash_a = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                kv_cache_namespace: Some(&namespace_a),
+                ..Default::default()
+            },
+        );
+        let hash_b = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                kv_cache_namespace: Some(&namespace_b),
+                ..Default::default()
+            },
+        );
+
+        assert_ne!(hash_a[0], hash_b[0]);
+    }
+
+    #[test]
     fn test_tokens_with_hashes_lora() {
         let tokens: Vec<u32> = (0..8).collect();
 
@@ -1028,6 +1121,23 @@ mod tests {
         assert_eq!(base_hashes.len(), lora_hashes.len());
         for (b, l) in base_hashes.iter().zip(lora_hashes.iter()) {
             assert_ne!(b, l);
+        }
+    }
+
+    #[test]
+    fn test_tokens_with_hashes_namespace() {
+        let tokens: Vec<u32> = (0..8).collect();
+
+        let mut base = TokensWithHashes::new(tokens.clone(), 4);
+        let base_hashes = base.get_or_compute_block_hashes().to_vec();
+
+        let mut with_namespace = TokensWithHashes::new(tokens, 4)
+            .with_kv_cache_namespace(vec!["tenant-a".to_string(), "user-1".to_string()]);
+        let namespace_hashes = with_namespace.get_or_compute_block_hashes().to_vec();
+
+        assert_eq!(base_hashes.len(), namespace_hashes.len());
+        for (base_hash, namespace_hash) in base_hashes.iter().zip(namespace_hashes.iter()) {
+            assert_ne!(base_hash, namespace_hash);
         }
     }
 

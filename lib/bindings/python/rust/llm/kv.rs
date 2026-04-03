@@ -34,6 +34,41 @@ fn depythonize_block_mm_infos(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<Blo
     depythonize(obj).map_err(to_pyerr)
 }
 
+fn normalize_namespace_components(value: serde_json::Value) -> PyResult<Vec<String>> {
+    let components = match value {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::String(s) => s
+            .split('|')
+            .map(str::trim)
+            .filter(|component| !component.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => Some(s),
+                other => Some(other.to_string()),
+            })
+            .flat_map(|item| {
+                item.split('|')
+                    .map(str::trim)
+                    .filter(|component| !component.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        other => vec![other.to_string()],
+    };
+
+    Ok(components)
+}
+
+fn depythonize_namespace_info(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    let value: serde_json::Value = depythonize(obj).map_err(to_pyerr)?;
+    normalize_namespace_components(value)
+}
+
 #[cfg(feature = "kv-indexer")]
 #[derive(Parser)]
 #[command(
@@ -188,6 +223,7 @@ pub fn compute_block_hash_for_seq_py(
             block_mm_infos: mm_infos.as_deref(),
             lora_name: lora_name.as_deref(),
             is_eagle,
+            ..Default::default()
         },
     );
 
@@ -350,6 +386,7 @@ impl KvEventPublisher {
                         &num_block_tokens,
                         &block_hashes_u64,
                         lora_name.as_deref(),
+                        None,
                         &warning_count,
                         mm_infos.as_deref(),
                         is_eagle,
@@ -928,7 +965,7 @@ impl KvRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (token_ids, model, stop_conditions=None, sampling_options=None, output_options=None, router_config_override=None, worker_id=None, dp_rank=None, extra_args=None, block_mm_infos=None, multi_modal_data=None, mm_routing_info=None))]
+    #[pyo3(signature = (token_ids, model, stop_conditions=None, sampling_options=None, output_options=None, router_config_override=None, worker_id=None, dp_rank=None, extra_args=None, block_mm_infos=None, multi_modal_data=None, mm_routing_info=None, cache_salt=None, namespace_info=None))]
     fn generate<'p>(
         &self,
         py: Python<'p>,
@@ -944,6 +981,8 @@ impl KvRouter {
         block_mm_infos: Option<PyObject>,
         multi_modal_data: Option<PyObject>,
         mm_routing_info: Option<PyObject>,
+        cache_salt: Option<String>,
+        namespace_info: Option<PyObject>,
     ) -> PyResult<Bound<'p, PyAny>> {
         // Depythonize the options with defaults
         let stop_conditions: StopConditions = if let Some(obj) = stop_conditions {
@@ -1000,6 +1039,10 @@ impl KvRouter {
                 )
             };
 
+        let namespace_info = namespace_info
+            .map(|obj| depythonize_namespace_info(obj.bind(py)))
+            .transpose()?;
+
         // Create tracker to capture worker routing info from KvRouter
         let tracker = Arc::new(RequestTracker::new());
 
@@ -1016,6 +1059,8 @@ impl KvRouter {
             .multi_modal_data(multi_modal_data)
             .mm_routing_info(mm_routing_info)
             .extra_args(extra_args)
+            .cache_salt(cache_salt)
+            .namespace_info(namespace_info)
             .tracker(Some(tracker.clone()));
 
         // Set routing hints if worker_id or dp_rank is provided
@@ -1058,7 +1103,7 @@ impl KvRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (token_ids, router_config_override=None, request_id=None, update_indexer=false, block_mm_infos=None, lora_name=None))]
+    #[pyo3(signature = (token_ids, router_config_override=None, request_id=None, update_indexer=false, block_mm_infos=None, lora_name=None, cache_salt=None, namespace_info=None))]
     fn best_worker<'p>(
         &self,
         py: Python<'p>,
@@ -1068,6 +1113,8 @@ impl KvRouter {
         update_indexer: bool,
         block_mm_infos: Option<PyObject>,
         lora_name: Option<String>,
+        cache_salt: Option<String>,
+        namespace_info: Option<PyObject>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let router_config_override = if let Some(obj) = router_config_override {
             let override_config: RouterConfigOverride =
@@ -1081,15 +1128,35 @@ impl KvRouter {
             .map(|obj| depythonize_block_mm_infos(obj.bind(py)))
             .transpose()?;
 
+        let namespace_info = namespace_info
+            .map(|obj| depythonize_namespace_info(obj.bind(py)))
+            .transpose()?;
+
         let chooser = self.inner.chooser.clone();
         let update_states = request_id.is_some();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let kv_hash_namespace = match (cache_salt.as_ref(), namespace_info.as_deref()) {
+                (None, None) => None,
+                (None, Some(namespace)) if namespace.is_empty() => None,
+                (None, Some(namespace)) => Some(namespace.to_vec()),
+                (Some(cache_salt), None) => Some(vec![cache_salt.clone()]),
+                (Some(cache_salt), Some(namespace)) if namespace.is_empty() => {
+                    Some(vec![cache_salt.clone()])
+                }
+                (Some(cache_salt), Some(namespace)) => {
+                    let mut components = Vec::with_capacity(namespace.len() + 1);
+                    components.push(cache_salt.clone());
+                    components.extend_from_slice(namespace);
+                    Some(components)
+                }
+            };
             let (best_worker, overlap_blocks) = chooser
                 .find_best_match(
                     request_id.as_deref(),
                     &token_ids,
                     block_mm_infos.as_deref(),
+                    kv_hash_namespace.as_deref(),
                     router_config_override.as_ref(),
                     update_states,
                     lora_name.clone(),
@@ -1109,6 +1176,10 @@ impl KvRouter {
                 }
                 if let Some(lora_name) = lora_name.as_ref() {
                     tokens_with_hashes = tokens_with_hashes.with_lora_name(lora_name.clone());
+                }
+                if let Some(namespace) = kv_hash_namespace.as_ref() {
+                    tokens_with_hashes =
+                        tokens_with_hashes.with_kv_cache_namespace(namespace.clone());
                 }
                 chooser
                     .record_routing_decision(tokens_with_hashes, best_worker)
@@ -1147,25 +1218,46 @@ impl KvRouter {
         })
     }
 
-    #[pyo3(signature = (token_ids, block_mm_infos=None, lora_name=None))]
+    #[pyo3(signature = (token_ids, block_mm_infos=None, lora_name=None, cache_salt=None, namespace_info=None))]
     fn get_potential_loads<'p>(
         &self,
         py: Python<'p>,
         token_ids: Vec<u32>,
         block_mm_infos: Option<PyObject>,
         lora_name: Option<String>,
+        cache_salt: Option<String>,
+        namespace_info: Option<PyObject>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let block_mm_infos = block_mm_infos
             .map(|obj| depythonize_block_mm_infos(obj.bind(py)))
             .transpose()?;
+        let namespace_info = namespace_info
+            .map(|obj| depythonize_namespace_info(obj.bind(py)))
+            .transpose()?;
         let chooser = self.inner.chooser.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let kv_hash_namespace = match (cache_salt.as_ref(), namespace_info.as_deref()) {
+                (None, None) => None,
+                (None, Some(namespace)) if namespace.is_empty() => None,
+                (None, Some(namespace)) => Some(namespace.to_vec()),
+                (Some(cache_salt), None) => Some(vec![cache_salt.clone()]),
+                (Some(cache_salt), Some(namespace)) if namespace.is_empty() => {
+                    Some(vec![cache_salt.clone()])
+                }
+                (Some(cache_salt), Some(namespace)) => {
+                    let mut components = Vec::with_capacity(namespace.len() + 1);
+                    components.push(cache_salt.clone());
+                    components.extend_from_slice(namespace);
+                    Some(components)
+                }
+            };
             let loads = chooser
                 .get_potential_loads(
                     &token_ids,
                     None,
                     block_mm_infos.as_deref(),
+                    kv_hash_namespace.as_deref(),
                     lora_name.as_deref(),
                 )
                 .await

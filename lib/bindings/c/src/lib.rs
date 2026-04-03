@@ -230,6 +230,7 @@ fn kv_event_create_stored_block_from_parts(
         kv_block_size,
         BlockHashOptions {
             lora_name,
+            kv_cache_namespace: None,
             ..Default::default()
         },
     )[0];
@@ -451,6 +452,7 @@ impl RouterHandles {
         &self,
         tokens: &[u32],
         block_mm_infos: Option<&[Option<dynamo_kv_router::protocols::BlockExtraInfo>]>,
+        kv_cache_namespace: Option<&[String]>,
         update_states: bool,
         lora_name: Option<String>,
         priority_jump: f64,
@@ -464,6 +466,7 @@ impl RouterHandles {
             .query_prefill_worker(
                 tokens,
                 block_mm_infos,
+                kv_cache_namespace,
                 update_states,
                 lora_name,
                 priority_jump,
@@ -514,6 +517,7 @@ impl RouterHandles {
             .find_best_match(
                 None,
                 tokens,
+                None,
                 None,
                 config_override.as_ref(),
                 false,
@@ -870,7 +874,7 @@ pub unsafe extern "C" fn add_request(
 
             // Compute overlap_blocks using the public method
             let overlap_blocks = match decode_router
-                .get_overlap_blocks(&tokens, None, worker, None)
+                .get_overlap_blocks(&tokens, None, None, worker, None)
                 .await
             {
                 Ok(overlap) => overlap,
@@ -884,6 +888,7 @@ pub unsafe extern "C" fn add_request(
                 .add_request(
                     request_id_str.clone(),
                     &tokens,
+                    None,
                     None,
                     overlap_blocks,
                     None,
@@ -1209,7 +1214,7 @@ pub unsafe extern "C" fn route_prefill_request(
 
     let result = handles.runtime.secondary().block_on(async {
         let (prefill_worker_id, prefill_dp_rank) = handles
-            .query_prefill_worker(&tokens, None, false, None, 0.0, allowed_worker_ids)
+            .query_prefill_worker(&tokens, None, None, false, None, 0.0, allowed_worker_ids)
             .await?;
 
         tracing::info!(

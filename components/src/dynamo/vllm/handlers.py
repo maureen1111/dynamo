@@ -1288,6 +1288,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         )
         if mm_uuids is not None:
             prompt_kwargs["multi_modal_uuids"] = mm_uuids
+        if request.get("cache_salt") is not None:
+            prompt_kwargs["cache_salt"] = request["cache_salt"]
+        if request.get("namespace_info") is not None:
+            prompt_kwargs["namespace_info"] = request["namespace_info"]
 
         prompt = TokensPrompt(**prompt_kwargs)
         return prompt, embedding_sequence_length, None

@@ -30,8 +30,15 @@ mod test_event_processing {
         let token_ids = vec![10, 20, 30, 40];
         let blk_hash = 0xdead_beef;
 
-        let stored =
-            create_stored_block_from_parts(kv_block_size, blk_hash, &token_ids, None, None, None);
+        let stored = create_stored_block_from_parts(
+            kv_block_size,
+            blk_hash,
+            &token_ids,
+            None,
+            None,
+            None,
+            None,
+        );
 
         assert_eq!(stored.block_hash.0, blk_hash);
         let expected_hash =
@@ -57,6 +64,7 @@ mod test_event_processing {
             &num_block_tokens,
             &block_hashes,
             None,
+            None,
             &Arc::new(AtomicU32::new(0)),
             None,
             None,
@@ -80,6 +88,7 @@ mod test_event_processing {
             &token_ids,
             &num_block_tokens,
             &block_hashes,
+            None,
             None,
             &warning_count,
             None,
@@ -105,6 +114,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             block_mm_infos: None,
+            block_hash_namespace: None,
             is_eagle: None,
         };
 
@@ -131,6 +141,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             block_mm_infos: None,
+            block_hash_namespace: None,
             is_eagle: None,
         };
         let lora_evt = RawKvEvent::BlockStored {
@@ -141,6 +152,7 @@ mod test_event_processing {
             medium: None,
             lora_name: Some("my-lora".to_string()),
             block_mm_infos: None,
+            block_hash_namespace: None,
             is_eagle: None,
         };
 
@@ -188,6 +200,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             block_mm_infos: None,
+            block_hash_namespace: None,
             is_eagle: None,
         };
         let evt2 = RawKvEvent::BlockStored {
@@ -198,6 +211,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             block_mm_infos: None,
+            block_hash_namespace: None,
             is_eagle: None,
         };
 
@@ -861,6 +875,7 @@ mod tests_startup_helpers {
             medium: None,
             lora_name: None,
             block_mm_infos: None,
+            block_hash_namespace: None,
             is_eagle: None,
         }];
 

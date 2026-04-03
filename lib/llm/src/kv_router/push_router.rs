@@ -202,6 +202,7 @@ impl KvPushRouter {
         let expected_output_tokens = routing.and_then(|r| r.expected_output_tokens);
         let allowed_worker_ids = routing.and_then(|r| r.allowed_worker_ids.clone());
         let (routing_token_ids, block_mm_infos) = request.block_mm_routing_info();
+        let kv_hash_namespace = request.kv_hash_namespace();
 
         // Get pre-selected worker based on phase, with backend_instance_id as fallback
         let preselected_id = match phase {
@@ -222,6 +223,7 @@ impl KvPushRouter {
                     Some(context_id),
                     routing_token_ids,
                     block_mm_infos,
+                    kv_hash_namespace.as_deref(),
                     request.router_config_override.as_ref(),
                     !is_query_only,
                     lora_name,
@@ -272,6 +274,7 @@ impl KvPushRouter {
             .get_overlap_blocks(
                 routing_token_ids,
                 block_mm_infos,
+                kv_hash_namespace.as_deref(),
                 worker,
                 lora_name.as_deref(),
             )
@@ -283,6 +286,7 @@ impl KvPushRouter {
                     context_id.to_string(),
                     routing_token_ids,
                     block_mm_infos,
+                    kv_hash_namespace.as_deref(),
                     overlap_blocks,
                     expected_output_tokens,
                     worker,
@@ -363,6 +367,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // This covers both pre-selected workers and find_best_match selections.
         if !is_query_only && !self.chooser.kv_router_config().use_kv_events {
             let lora_name = request.routing.as_ref().and_then(|r| r.lora_name.clone());
+            let kv_hash_namespace = request.kv_hash_namespace();
             let (routing_token_ids, block_mm_infos) = request.block_mm_routing_info();
             let worker = WorkerWithDpRank::new(instance_id, dp_rank);
             let mut tokens_with_hashes =
@@ -373,6 +378,10 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             }
             if let Some(lora_name) = lora_name {
                 tokens_with_hashes = tokens_with_hashes.with_lora_name(lora_name);
+            }
+            if let Some(namespace) = kv_hash_namespace.as_deref() {
+                tokens_with_hashes =
+                    tokens_with_hashes.with_kv_cache_namespace(namespace.to_vec());
             }
             if let Err(e) = self
                 .chooser
