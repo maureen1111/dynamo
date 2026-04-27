@@ -8,16 +8,25 @@
 #        docker build -f recipes/deepseek-v4-flash/sglang/Dockerfile.dsv4-sglang \
 #          -t <your-registry>/sglang-dsv4:<tag> .
 
+ARG TARGETARCH
 ARG DYNAMO_SRC_IMAGE=dynamo:latest-sglang-runtime
-ARG DSV4_BASE_IMAGE=lmsysorg/sglang:deepseek-v4-blackwell
+ARG DSV4_BASE_IMAGE_AMD64=lmsysorg/sglang:deepseek-v4-blackwell
+ARG DSV4_BASE_IMAGE_ARM64=lmsysorg/sglang:deepseek-v4-grace-blackwell
+ARG MANYLINUX_IMAGE_AMD64=quay.io/pypa/manylinux_2_28_x86_64
+ARG MANYLINUX_IMAGE_ARM64=quay.io/pypa/manylinux_2_28_aarch64
+
+FROM ${MANYLINUX_IMAGE_AMD64} AS wheel_builder_base_amd64
+FROM ${MANYLINUX_IMAGE_ARM64} AS wheel_builder_base_arm64
 
 # ---------- Stage 1: Build dynamo wheels with V4 parsers ----------
-FROM quay.io/pypa/manylinux_2_28_x86_64 AS wheel_builder
+FROM wheel_builder_base_${TARGETARCH} AS wheel_builder
 
 RUN yum install -y openssl-devel clang-devel && yum clean all
 
 # Modern protoc
-RUN curl -sL https://github.com/protocolbuffers/protobuf/releases/download/v28.3/protoc-28.3-linux-x86_64.zip \
+RUN ARCH=$(uname -m) && \
+    PROTOC_ARCH=$([ "$ARCH" = "aarch64" ] && echo "aarch_64" || echo "x86_64") && \
+    curl -sL https://github.com/protocolbuffers/protobuf/releases/download/v28.3/protoc-28.3-linux-${PROTOC_ARCH}.zip \
     -o /tmp/protoc.zip && unzip -o /tmp/protoc.zip -d /usr/local && rm /tmp/protoc.zip
 
 # Rust
@@ -42,8 +51,11 @@ RUN pip wheel --no-deps -w /opt/dynamo/wheelhouse .
 # ---------- Stage 2: Dynamo sglang-runtime donor ----------
 FROM ${DYNAMO_SRC_IMAGE} AS dynamo_src
 
+FROM ${DSV4_BASE_IMAGE_AMD64} AS dsv4_base_amd64
+FROM ${DSV4_BASE_IMAGE_ARM64} AS dsv4_base_arm64
+
 # ---------- Stage 3: Final image ----------
-FROM ${DSV4_BASE_IMAGE}
+FROM dsv4_base_${TARGETARCH} AS final_base
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -53,8 +65,15 @@ COPY --from=dynamo_src /usr/local/bin/etcd /usr/local/bin/etcd
 ENV PATH=/usr/local/bin/etcd:${PATH}
 
 # UCX libs
+FROM final_base AS final_amd64
 COPY --from=dynamo_src /usr/lib/x86_64-linux-gnu/ucx /usr/lib/x86_64-linux-gnu/ucx
 COPY --from=dynamo_src /usr/lib/x86_64-linux-gnu/libuc*.so* /usr/lib/x86_64-linux-gnu/
+
+FROM final_base AS final_arm64
+COPY --from=dynamo_src /usr/lib/aarch64-linux-gnu/ucx /usr/lib/aarch64-linux-gnu/ucx
+COPY --from=dynamo_src /usr/lib/aarch64-linux-gnu/libuc*.so* /usr/lib/aarch64-linux-gnu/
+
+FROM final_${TARGETARCH} AS final
 
 # NIXL + deps (pip packages with native libs)
 COPY --from=dynamo_src /usr/local/lib/python3.12/dist-packages/nixl* /usr/local/lib/python3.12/dist-packages/
